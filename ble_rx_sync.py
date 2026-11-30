@@ -43,6 +43,9 @@ Sync CSV columns (one row per estimate; unused columns are blank):
               (>0: Pi clock runs faster), n bins, spread_us (floor noise),
               delay_p50/p95/max_us = delay above the floor since the last report
   kind=pair   a matched event: t_ref_us, t_node_us, residual_us against the current fit
+  kind=truth  a truth pulse (trigger = 2, truth_pulse.py): offset_us = true offset,
+              residual_us = event estimate - truth, ble_offset_us = BLE-only estimate
+              (truth pulses are never used as events)
   kind=sync   node vs reference node: offset_us = node clock - ref clock at t_ref_us,
               skew_ppm (>0: node clock runs faster), n pairs, spread_us,
               ble_offset_us = the same offset estimated from stage 1 alone (for comparison)
@@ -194,6 +197,9 @@ class ClockMap:
         if self.last_tx is not None and tx_us < self.last_tx - 1_000_000:
             log_msg("node clock went backwards (ESP32 reboot?), restarting its clock map")
             self.reset()
+            rebooted = True
+        else:
+            rebooted = False
         self.last_tx = max(tx_us, self.last_tx or 0)
         d = rx_ns / 1000.0 - tx_us
         if self.x0 is None:
@@ -209,6 +215,7 @@ class ClockMap:
             self._refit()  # once per bin: cheap enough for the < 5 % CPU goal
         if self.ready:
             self.excess.append(d - self.model_d(tx_us))
+        return rebooted
 
     def _refit(self):
         done = list(self.bins)[:-1]  # the newest bin is still filling up
@@ -345,12 +352,21 @@ class SyncEngine:
         self.args = args
         self.out = out
         self.maps = {}
-        self.events = EventSync(self.maps, args.ref_node, args.pair_window_ms, args.refractory_ms,
-                                args.min_pairs_skew, args.min_span_s, args.max_pairs)
+        self.new_event_state()
         self.report_ns = int(args.report_s * 1e9)
         self.next_report = None
         self.last_rx = 0
         self.write_line(",".join(SYNC_COLS), header=True)
+
+    def new_event_state(self):
+        a = self.args
+        self.events = EventSync(self.maps, a.ref_node, a.pair_window_ms, a.refractory_ms,
+                                a.min_pairs_skew, a.min_span_s, a.max_pairs)
+        # Truth pulses (trigger = 2, from truth_pulse.py): paired the same way, but only used to
+        # score the estimate, never as events. Pulses are >= 1 s apart, so a wide window is safe.
+        self.truth = EventSync(self.maps, a.ref_node, 400.0, 900.0, 4, 60.0, 10000)
+        self.truth_err = []      # event estimate - truth, us
+        self.truth_err_ble = []  # BLE-only estimate - truth, us
 
     def write_line(self, line, header=False):
         if header and hasattr(self.out, "tell"):
@@ -380,15 +396,34 @@ class SyncEngine:
         m = self.maps.get(node)
         if m is None:
             m = self.maps[node] = ClockMap(self.args.bin_s, self.args.window_s)
-        m.add(tx, rx_ns)
-        if trigger and t_edge:
+        if m.add(tx, rx_ns):
+            self.new_event_state()  # pairs from before a reboot use the old clock: drop them
+        if trigger == 1 and t_edge:
             for row in self.events.on_edge(node, t_edge):
                 self.write(rx_ns, row)
+        elif trigger == 2 and t_edge:
+            for row in self.truth.on_edge(node, t_edge):
+                if row["kind"] == "pair":
+                    self.score_truth(rx_ns, row)
         if self.next_report is None:
             self.next_report = rx_ns + self.report_ns
         elif rx_ns >= self.next_report:
             self.report(rx_ns)
             self.next_report += self.report_ns * max(1, (rx_ns - self.next_report) // self.report_ns + 1)
+
+    def score_truth(self, rx_ns, pair):
+        other, t_ref = pair["node"], pair["t_ref_us"]
+        true_off = pair["t_node_us"] - t_ref
+        row = dict(kind="truth", node=other, offset_us=float(true_off), t_ref_us=t_ref,
+                   t_node_us=pair["t_node_us"])
+        if self.maps[other].ready and self.maps[self.args.ref_node].ready:
+            row["ble_offset_us"] = self.events.ble_offset(other, t_ref)
+            self.truth_err_ble.append(row["ble_offset_us"] - true_off)
+        if other in self.events.fits:
+            est = self.events.sync_row(other, t_ref)["offset_us"]
+            row["residual_us"] = est - true_off
+            self.truth_err.append(row["residual_us"])
+        self.write(rx_ns, row)
 
     def report(self, rx_ns=None, final=False):
         rx_ns = rx_ns or self.last_rx
@@ -413,6 +448,11 @@ class SyncEngine:
                     f"drift {row['skew_ppm']:+.2f} ppm (from {f['slope_from']}), {f['n']} event pairs, "
                     f"spread {row['spread_us']:.0f} us; BLE-only offset differs by "
                     f"{(row['ble_offset_us'] - row['offset_us']) / 1000:+.2f} ms")
+        for name, errs in (("event sync", self.truth_err), ("BLE-only", self.truth_err_ble)):
+            if errs:
+                mae = sum(abs(e) for e in errs) / len(errs)
+                log_msg(f"truth check, {name}: mean error {sum(errs) / len(errs):+.0f} us, "
+                        f"MAE {mae:.0f} us, last {errs[-1]:+.0f} us ({len(errs)} pulses)")
         if final and not self.events.fits and len(self.maps) > 1:
             log_msg("no event pairs yet: knock/clap near both sensors so both nodes trigger")
 

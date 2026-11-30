@@ -17,9 +17,11 @@ Usage:
   python3 sync.py run.csv --bias-us -1100 --truth truth.csv --plot sync.png --out est.csv
   python3 sync.py run.csv --pairing pattern                # pair events without packet timing
   python3 sync.py run.csv --follow                         # live, while ble_rx.py writes run.csv
+  python3 sync.py cal.csv --calibrate-bias                 # measure --bias-us (knocks + truth pulses)
 
 --bias-us is the calibrated (sound delay - ACU delay) for your reference tap position.
-Measure it once with the logic analyzer. See SYNC.md.
+Measure it once: record knocks at that spot with truth_pulse.py running, then
+--calibrate-bias prints the value (or use the logic analyzer, see SYNC.md).
 
 Truth: if the CSV has truth-pulse packets (trigger = 2, from truth_pulse.py and the
 v3/v2 sketches), sync.py pairs them and uses them as truth automatically. Pulse
@@ -182,6 +184,8 @@ class EventDetector:
         self.last = None
 
     def is_new(self, t_edge):
+        if self.last is not None and t_edge < self.last - 1_000_000:
+            self.last = None  # the node's clock restarted (reboot): forget the old edge
         new = self.last is None or t_edge - self.last >= self.holdoff_us
         self.last = t_edge if self.last is None else max(self.last, t_edge)
         return new
@@ -836,6 +840,42 @@ def summary(sync, records, methods=METHODS, out=None):
     return res
 
 
+def calibrate_bias(rows, sync, truth, eps_us=300.0, out=None):
+    """Measure --bias-us from a run that has both knock events and truth pulses.
+
+    For each event pair, z = t_sound - t_acu = true offset + (sound delay - ACU delay).
+    The truth pulses give the true offset (interpolated to the event time), so
+    z - truth is the bias of that one knock. Knocks at one spot give one tight
+    cluster; the median of the largest cluster is the value for --bias-us.
+    """
+    out = out or sys.stdout
+    tp = np.array(sorted(truth_to_pi(rows, truth, rows[0].pi_us)))
+    if len(tp) < 2 or not sync.pairs:
+        print("calibrate: need truth pulses AND knock pairs in the same run "
+              f"({len(tp)} truth points, {len(sync.pairs)} pairs)", file=out)
+        return None
+    pt = np.array([p[0] for p in sync.pairs])
+    pz = np.array([p[1] for p in sync.pairs])
+    inside = (pt >= tp[0, 0]) & (pt <= tp[-1, 0])  # interpolate only, never extrapolate
+    if not inside.any():
+        print("calibrate: no knock pairs between the first and last truth pulse", file=out)
+        return None
+    d = pz[inside] - np.interp(pt[inside], tp[:, 0], tp[:, 1])
+    band = densest_cluster(d, eps_us)
+    bias = float(np.median(d[band]))
+    spread = float(np.std(d[band]))
+    print(f"calibrate: {inside.sum()} knock pairs with truth; {len(band)} within +/-{eps_us:.0f} us "
+          f"of the main cluster", file=out)
+    print(f"calibrate: bias = {bias:+.0f} us (std {spread:.0f} us per knock, all pairs: "
+          f"median {np.median(d):+.0f}, 5-95 % {np.percentile(d, 5):+.0f} .. {np.percentile(d, 95):+.0f} us)",
+          file=out)
+    if len(band) < 0.7 * inside.sum():
+        print("calibrate: many pairs fall outside the main cluster: knocks at several spots, "
+              "or wrong pairs. Knock at ONE fixed spot for calibration.", file=out)
+    print(f"calibrate: use  --bias-us {bias:.0f}", file=out)
+    return bias
+
+
 def write_estimates(path, records, methods=METHODS):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -937,6 +977,7 @@ def plot(path, rows, sync, records, methods=METHODS):
 def follow(path, cfg, every_s=5.0):
     """Read the CSV as ble_rx.py appends to it, and print the hybrid estimate."""
     sync = OnlineSync(cfg, methods=("ours_hybrid",))
+    last_tx = {}  # node -> last tx_us, to notice a reboot
     cpu0, wall0 = time.process_time(), time.monotonic()
     last = wall0
     buf = ""
@@ -951,6 +992,15 @@ def follow(path, cfg, every_s=5.0):
                 p = parse_row(buf.strip().split(","))
                 buf = ""
                 if p is not None:
+                    prev = last_tx.get(p.node)
+                    last_tx[p.node] = p.tx
+                    if prev is not None and p.tx < prev - 1_000_000:
+                        # A node rebooted (e.g. reflashed): its clock restarted, so every
+                        # estimate and pair from before is useless. Start over from here.
+                        print(f"# node {p.node} rebooted: restarting the sync from this packet",
+                              flush=True)
+                        sync = OnlineSync(cfg, methods=("ours_hybrid",))
+                        errs, n_truth = [], 0
                     sync.on_packet(p)
                     while n_truth < len(sync.truth_pairs):
                         t_pi, ta, ts = sync.truth_pairs[n_truth]
@@ -968,7 +1018,9 @@ def follow(path, cfg, every_s=5.0):
                 if e:
                     print(f"t={sync.now:8.1f}s offset={e['offset_us']:14.0f} us "
                           f"+/-{e['sigma_us']:6.0f}  drift={e['drift_ppm']:7.2f} ppm  "
-                          f"mode={e['mode']:6} groups={len(kf.groups)} pairs={len(sync.pairs)} "
+                          f"mode={e['mode']:6} groups={len(kf.groups)} "
+                          f"events acu={len(sync.events[NODE_ACU])} snd={len(sync.events[NODE_SOUND])} "
+                          f"pairs={len(sync.pairs)} "
                           f"cpu={cpu:.2f}%" +
                           (f"  truth: last err={errs[-1]:+.0f} us, MAE={np.mean(np.abs(errs)):.0f} us "
                            f"(n={len(errs)})" if errs else ""), flush=True)
@@ -994,6 +1046,8 @@ def main(argv=None):
     p.add_argument("--plot", help="save plots to this PNG")
     p.add_argument("--out", help="save estimates to this CSV")
     p.add_argument("--follow", action="store_true", help="live mode")
+    p.add_argument("--calibrate-bias", action="store_true",
+                   help="measure --bias-us from knocks + truth pulses in this run")
     p.add_argument("--no-weights", dest="use_weights", action="store_false", default=None)
     for f in fields(Config):
         if f.name == "use_weights":
@@ -1021,6 +1075,9 @@ def main(argv=None):
             print(f"Truth: {len(truth)} truth-pulse pairs from the CSV")
     sync, records = replay(rows, cfg, truth=truth, pairing=args.pairing)
     summary(sync, records)
+    if args.calibrate_bias:
+        print()
+        calibrate_bias(rows, sync, truth or [])
     if args.out:
         write_estimates(args.out, records)
     if args.plot:
