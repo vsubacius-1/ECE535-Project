@@ -33,7 +33,7 @@ In recent years, smart devices and connected technologies have become increasing
 
 ## 4. System Blocks
 
-![System Blocks](system_block.jpg)
+![System Blocks](System_block.jpg)
 
 ## 5. Hardware / Software Requirements
 
