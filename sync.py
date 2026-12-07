@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Clock synchronization for the two ESP32 nodes, from the CSV that ble_rx.py writes.
+"""
+Timing Synchronization via Sensing
+Instructor: Fatima Anwar
+Team: Vytas Subacius, Phu Nguyen, Liam Earle, Sze Nga Wong
 
 The result is the clock offset between the nodes: offset = t_sound - t_acu, in us,
 for one physical instant. Drift is the rate of change of the offset, in ppm (us/s).
 
-Four methods get the same data, so you can compare them:
+Dependency: 
+Numpy, Matplotlib
 
-  haest        Baseline. HAEST (RTAS 2024) Section V-A: k-means on event offsets,
-               mean of the cluster slopes, offset of the cluster with the smallest mean.
+Four methods get the same data, so you can compare them:
+  haest        Baseline. Our reimplementation of HAEST (RTAS 2024) Section V-A:
+               k-means on event offsets, mean of the cluster slopes, offset of the least-delay cluster (see haest_pick).
   packets      Packet timing only: the lower envelope of the BLE delay. No events.
   ours_events  Our Kalman filter, events only.
   ours_hybrid  Our Kalman filter. The packets give the drift, the events give the offset.
@@ -26,8 +31,6 @@ Measure it once: record knocks at that spot with truth_pulse.py running, then
 Truth: if the CSV has truth-pulse packets (trigger = 2, from truth_pulse.py and the
 v3/v2 sketches), sync.py pairs them and uses them as truth automatically. Pulse
 packets are never used as events. --truth FILE overrides them.
-
-Needs numpy. --plot also needs matplotlib.
 """
 
 import argparse
@@ -36,10 +39,10 @@ import csv
 import math
 import sys
 import time
+import numpy as np
 from collections import deque, namedtuple
 from dataclasses import dataclass, fields
 
-import numpy as np
 
 NODE_ACU = 1
 NODE_SOUND = 2
@@ -55,43 +58,47 @@ Event = namedtuple("Event", "node t_pi t_edge level")
 @dataclass
 class Config:
     # Event detection and pairing
-    holdoff_ms: float = 250.0        # quiet time that separates two events on one node
-    pair_window_ms: float = 50.0     # max Pi-time difference of a sound/ACU pair (start)
-    pair_window_narrow_ms: float = 10.0  # after pair_narrow_after pairs, centred on their median
-    pair_narrow_after: int = 5
-    resolve_margin_s: float = 0.5    # wait this long for late packets before pairing
-    coarse_bin_s: float = 2.0        # envelope bin for the coarse node -> Pi mapping
-    pattern_window_s: float = 120.0  # --pairing pattern: window length
-    pattern_tol_us: float = 10000.0  # --pairing pattern: match tolerance
-    truth_match_s: float = 0.4       # pair truth pulses from the two nodes within this
+    holdoff_ms: float = 250.0   # min gap between two events on one node
+    pair_window_ms: float = 50.0     # initial pairing window (Pi time)
+    pair_window_narrow_ms: float = 10.0  
+    pair_narrow_after: int = 5       # use the narrow window after this many pairs
+    resolve_margin_s: float = 0.5    # wait time for late packets before pairing
+    coarse_bin_s: float = 2.0        # bin size for node -> Pi time mapping
+    pattern_window_s: float = 120.0  # only for --pairing pattern
+    pattern_tol_us: float = 10000.0  
+    truth_match_s: float = 0.4       # max gap when matching truth pulses
+
     # Calibration
-    bias_us: float = 0.0             # (sound delay - ACU delay) of the reference group
+    bias_us: float = 0.0             # sound delay - ACU delay at ref spot (see --calibrate-bias)
+
     # Kalman filter
     kf_bin_s: float = 10.0           # one packet measurement per bin
-    kf_bin_min_frac: float = 0.25    # skip a bin with fewer packets than this share
-    sigma_pkt_us: float = 500.0      # noise of one packet-envelope measurement
-    sigma_ev_us: float = 300.0       # noise of one event pair at normal amplitude
+    kf_bin_min_frac: float = 0.25    # drop bins with too few packets
+    sigma_pkt_us: float = 500.0      
+    sigma_ev_us: float = 300.0       
     q_theta: float = 1.0             # offset random walk, us^2/s
     q_alpha: float = 0.002           # drift random walk, ppm^2/s
     q_pkt: float = 20.0              # packet-bias random walk, us^2/s
-    alpha0_ppm: float = 50.0         # prior drift uncertainty
-    max_drift_ppm: float = 60.0      # events-only start: largest drift to consider
-    bpkt0_us: float = 5000.0         # prior uncertainty of the packet bias
-    gate: float = 3.0                # join a group if the innovation is < gate sigma
-    group_eps_us: float = 500.0      # half-width of a new group
+    alpha0_ppm: float = 50.0         # initial drift std
+    max_drift_ppm: float = 60.0      # drift search range, events-only mode
+    bpkt0_us: float = 5000.0         # initial packet bias std
+    gate: float = 3.0                # NIS gate (sigmas)
+    group_eps_us: float = 500.0      
     group_min: int = 3               # events needed to confirm a new group
-    pending_timeout_s: float = 1200.0  # forget unmatched events after this time
-    reref_margin_us: float = 500.0   # switch reference if a group is this much lower
+    pending_timeout_s: float = 1200.0  
+    reref_margin_us: float = 500.0   
     use_weights: bool = True         # weight events by amplitude
+
     # HAEST baseline (values from the paper)
     haest_window_s: float = 600.0
     haest_k: int = 20
     haest_min_cluster: int = 3
+    # HAEST picks the min-mean cluster since delay only adds to the offset.
+    # Our z = t_sound - t_acu and the ACU is late, so delay makes z smaller -> use "max".
+    haest_pick: str = "max"
 
 
-# --------------------------------------------------------------------------
-# CSV input
-# --------------------------------------------------------------------------
+# ================ CSV loading ================
 
 def parse_row(rec):
     """Return a Packet from one CSV record, or None for a header or a bad line."""
@@ -111,6 +118,8 @@ def load_csv(path):
     with open(path, newline="") as f:
         rows = [p for p in (parse_row(r) for r in csv.reader(f)) if p is not None]
     rows.sort(key=lambda p: p.pi_us)
+
+    # if a node's tx clock jumps back > 1 s it rebooted -> drop its data before that
     last_tx = {}
     cut = {n: 0 for n in NODES}
     for i, p in enumerate(rows):
@@ -125,7 +134,7 @@ def load_csv(path):
 
 
 def load_truth(path):
-    """Truth CSV: t_acu_us,t_sound_us = both node clocks at the same instant."""
+    # each row: t_acu_us, t_sound_us (both clocks at the same instant)
     out = []
     with open(path, newline="") as f:
         for rec in csv.reader(f):
@@ -136,14 +145,13 @@ def load_truth(path):
     return out
 
 
-# --------------------------------------------------------------------------
-# Building blocks
-# --------------------------------------------------------------------------
+
+# ================  Building blocks ================ 
 
 class Envelope:
-    """Max of u = tx - pi_rx in fixed Pi-time bins.
-
-    u = (node clock - Pi clock) - BLE delay. The delay is always positive, so the
+    """
+    Max of u = tx - pi_rx in fixed Pi-time bins.
+    u = clock offset - BLE delay. The delay is always positive, so the
     max in a bin is the node offset minus the smallest delay.
     """
 
@@ -152,7 +160,7 @@ class Envelope:
         self.k = None
         self.cur = -math.inf
         self.n = 0
-        self.prev = None  # (k, max) of the last complete bin
+        self.prev = None  # (k, max) of the last finished bin
 
     def add(self, t, u):
         """Add one packet. Return (k, max, count) when a bin completes, else None."""
@@ -170,6 +178,7 @@ class Envelope:
         return done
 
     def value(self):
+        # current bin, or previous one if it's higher (current may have few packets)
         v = self.cur
         if self.prev is not None and self.prev[0] == self.k - 1:
             v = max(v, self.prev[1])
@@ -192,11 +201,8 @@ class EventDetector:
 
 
 class Pairer:
-    """Pair ACU and sound events whose Pi times are within +/- W.
-
-    A pair is kept only if it is unique both ways. If a window has two
-    candidates, the event is discarded.
-    """
+    # match ACU/sound events within +/- w in Pi time.
+    # only keep a pair if it's the only match both ways, otherwise drop it
 
     def __init__(self, cfg):
         self.w = cfg.pair_window_ms / 1000.0
@@ -210,7 +216,7 @@ class Pairer:
         self.unmatched = 0
 
     def _window(self):
-        """(centre, half-width) of the search window for s.t_pi - a.t_pi."""
+        # (center, half width); narrows around the median gap once we have a few pairs
         if len(self.recent) >= self.narrow_after:
             return float(np.median(self.recent)), self.w_narrow
         return 0.0, self.w
@@ -222,11 +228,13 @@ class Pairer:
 
     def resolve(self, now):
         out = []
+        # wait until late sound packets could have arrived
         while self.todo and self.todo[0].t_pi + self.w + self.margin <= now:
             a = self.todo.popleft()
             m, w = self._window()
             ss = [s for s in self.hist[NODE_SOUND] if abs(s.t_pi - a.t_pi - m) <= w]
             if len(ss) == 1:
+                # also check the other direction
                 aa = [x for x in self.hist[NODE_ACU] if abs(ss[0].t_pi - x.t_pi - m) <= w]
                 if len(aa) == 1:
                     out.append((a, ss[0]))
@@ -236,6 +244,7 @@ class Pairer:
                 self.ambiguous += 1
             else:
                 self.unmatched += 1
+        # drop old history        
         keep_after = now - (2 * self.w + self.margin + 2.0)
         for n in NODES:
             h = self.hist[n]
@@ -245,7 +254,7 @@ class Pairer:
 
 
 def kmeans_1d(v, k, iters=50):
-    """Plain 1-D k-means with quantile start. Returns (labels, centers)."""
+    # simple 1-D k-means, quantile init -> (labels, centers)
     k = max(1, min(k, len(np.unique(v))))
     c = np.quantile(v, (np.arange(k) + 0.5) / k)
     labels = np.zeros(len(v), dtype=int)
@@ -259,12 +268,9 @@ def kmeans_1d(v, k, iters=50):
 
 
 def ransac_line(t, z, eps, slope_lo, slope_hi):
-    """Line z = z_i + slope * (t - t_i) through the most points within +/- eps,
-    with slope_lo <= slope <= slope_hi.
-
-    Tries every pair of points, and each point alone with the middle slope (fine
-    for the < 100 points it gets). Returns (inlier indices, slope).
-    """
+    # find the line (slope in [lo, hi]) with the most points within +/- eps.
+    # brute force over all point pairs + mid slope, ok for < 100 points
+    # returns (inlier idx, slope)
     best, best_slope = np.array([], dtype=int), 0.0
     n = len(t)
     mid = 0.5 * (slope_lo + slope_hi)
@@ -280,7 +286,7 @@ def ransac_line(t, z, eps, slope_lo, slope_hi):
 
 
 def densest_cluster(r, eps):
-    """Indices of the largest set of values that fit in a band of width 2*eps."""
+    # indices of the biggest group of values that fit in a 2*eps band
     order = np.argsort(r)
     rs = r[order]
     j = np.searchsorted(rs, rs + 2 * eps, side="right")
@@ -289,20 +295,16 @@ def densest_cluster(r, eps):
     return order[i:j[i]]
 
 
-# --------------------------------------------------------------------------
-# Estimators. All take packet(t, z) and event(t, z, sigma), and return
-# estimate(t) -> dict(offset_us, drift_ppm, sigma_us, mode) or None.
-# Time t is in s from the start of the run (Pi clock).
-# --------------------------------------------------------------------------
+# ================ estimators ================
+# all have packet(t, z), event(t, z, sigma) and
+# estimate(t) -> dict(offset_us, drift_ppm, sigma_us, mode) or None. t = Pi time (s)
 
 class HaestBaseline:
-    """HAEST Section V-A, on a rolling window of event pairs.
-
-    1. Cluster the offsets with k-means (k = 20).  2. Drop clusters with < 3 points.
-    3. Fit a slope per cluster; drift = mean slope.  4. Offset = mean of the cluster
-    with the smallest mean. We extrapolate that offset to the query time with the
-    drift (the paper does not say; this choice helps the baseline).
-    """
+    # our reimplementation of HAEST sec. V-A, on a rolling window of event pairs:
+    # k-means (k=20) -> drop clusters < 3 pts -> drift = mean of cluster slopes
+    # -> offset = mean of the least-delay cluster (see haest_pick).
+    # paper doesn't say how to get the offset between events; we extrapolate
+    # with the drift (helps the baseline)
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -335,8 +337,9 @@ class HaestBaseline:
             tj, zj = t[m], z[m]
             if np.ptp(tj) > 0:
                 drifts.append(np.polyfit(tj, zj, 1)[0])
-            if best is None or zj.mean() < best[0]:
-                best = (zj.mean(), tj.mean())
+            mean = zj.mean()
+            if best is None or (mean > best[0] if c.haest_pick == "max" else mean < best[0]):
+                best = (mean, tj.mean())
         if best is None or not drifts:
             return None
         drift = float(np.mean(drifts))
@@ -356,8 +359,8 @@ class HybridKF:
              The reference group has b = 0 and zero variance.
 
     Measurements
-      packet bin:  z = theta + b_pkt         (every kf_bin_s, if use_packets)
-      event pair:  z = theta + b_g           (g = the group the event matches)
+      packet bin:  z = theta + b_pkt         
+      event pair:  z = theta + b_g           (g = best matching group)
 
     An event that matches no group waits in `pending`. When group_min pending
     events agree within group_eps_us (after the drift is removed), they form a
@@ -378,9 +381,9 @@ class HybridKF:
         self.pending = []
         self.updates = 0
 
-    # -- Kalman basics ----------------------------------------------------
+    # ================ Kalman basics ================
     def _advance(self, t):
-        """Predict forward to t. If t is in the past, return the lag (s)."""
+        # Predict forward to t. If t is in the past, return the lag (s)
         if t <= self.t:
             return self.t - t
         c = self.cfg
@@ -399,7 +402,7 @@ class HybridKF:
         return 0.0
 
     def _h(self, lag, col=None):
-        """Row of H for theta at (self.t - lag), plus one bias column."""
+        # Row of H for theta at (self.t - lag), plus one bias column.
         h = np.zeros(len(self.x))
         h[0] = 1.0
         h[1] = -lag
@@ -426,7 +429,7 @@ class HybridKF:
         self.P = P
         return n
 
-    # -- measurements -----------------------------------------------------
+    # ================ measurements ================
     def packet(self, t, z):
         if not self.use_packets:
             return
@@ -474,8 +477,7 @@ class HybridKF:
         ts = np.array([p[0] for p in self.pending])
         zs = np.array([p[1] for p in self.pending])
         if self.x is None:
-            # Events-only start: drift unknown. Find the line (offset + drift) that
-            # most events agree with. Ask for one more event than usual.
+            # events-only: drift unknown, search the full range, need 1 extra event
             lo, hi, need = -c.max_drift_ppm, c.max_drift_ppm, c.group_min + 1
         else:
             # Drift known to +/- 3 sigma (from packets in hybrid mode).
@@ -521,7 +523,7 @@ class HybridKF:
         return True
 
     def _rereference(self, col):
-        """Make group `col` the reference: theta += b_col, all other biases -= b_col."""
+        # group col becomes the ref: theta += b_col, other biases -= b_col
         n = len(self.x)
         T = np.eye(n)
         T[0, col] += 1.0
@@ -556,10 +558,7 @@ def make_estimators(cfg, methods=METHODS):
     }
     return {m: table[m]() for m in methods}
 
-
-# --------------------------------------------------------------------------
-# Online pipeline: feed packets in arrival order.
-# --------------------------------------------------------------------------
+# ================ online pipeline (packets in arrival order) ================
 
 class OnlineSync:
     def __init__(self, cfg, methods=METHODS, auto_pair=True):
@@ -609,7 +608,7 @@ class OnlineSync:
                 self.add_pair(a, s)
 
     def _truth_pulse(self, node, t_pi, t_edge):
-        """Pair a truth pulse with the other node's pulse of the same instant."""
+        # match with the other node's pulse of the same instant
         other = NODE_SOUND if node == NODE_ACU else NODE_ACU
         cands = [x for x in self.truth_open[other] if abs(x[0] - t_pi) <= self.cfg.truth_match_s]
         if len(cands) == 1:
@@ -641,6 +640,7 @@ class OnlineSync:
                 self.bins[n_].pop(k, None)
 
     def _weight(self, ev):
+        # quieter knock -> noisier timestamp -> bigger sigma
         lv = self.levels[ev.node]
         med = float(np.median(lv)) if len(lv) >= 5 else max(ev.level, 1)
         return min(3.0, max(0.5, math.sqrt(max(med, 1.0) / max(ev.level, 1.0))))
@@ -659,18 +659,12 @@ class OnlineSync:
     def estimate(self, t):
         return {m: e.estimate(t) for m, e in self.est.items()}
 
-
-# --------------------------------------------------------------------------
-# Pattern pairing: pair events by their time pattern, with no packet timing.
-# --------------------------------------------------------------------------
+# ================ pattern pairing (no packet timing) ================
 
 def pattern_pairs(acu, snd, cfg):
-    """Pair events by the gaps between them.
-
-    In each window, find the offset h that lines up the most ACU events with
-    sound events (the peak of all differences s - a). Then pair each ACU event
-    with the one sound event near a + h. Taps must not be perfectly periodic.
-    """
+    # pair events by their gaps: per window, find the shift h that lines up the
+    # most ACU/sound events, then pair each a with the one sound event near a + h.
+    # doesn't work if the knocks are perfectly periodic
     if len(acu) < 3 or len(snd) < 3:
         return []
     A = np.array([e.t_edge for e in acu], dtype=np.int64)
@@ -707,13 +701,10 @@ def pattern_pairs(acu, snd, cfg):
     out.sort(key=lambda p: p[0].t_pi)
     return out
 
-
-# --------------------------------------------------------------------------
-# Offline replay, evaluation, plots
-# --------------------------------------------------------------------------
+# ================ offline replay, evaluation, plots ================
 
 def truth_to_pi(rows, truth, t0_us):
-    """Map each truth instant to Pi time (s) with the ACU packet envelope."""
+    # truth instant -> Pi time (s), using the ACU packet envelope
     acu = [p for p in rows if p.node == NODE_ACU]
     tx = np.array([p.tx for p in acu], dtype=np.int64)
     u = np.array([p.tx - p.pi_us for p in acu])
@@ -728,7 +719,7 @@ def truth_to_pi(rows, truth, t0_us):
 
 
 def truth_from_csv(rows, cfg):
-    """Truth pairs (t_acu_us, t_sound_us) from the truth-pulse packets (trigger = 2)."""
+    # truth pairs (t_acu_us, t_sound_us) from the trigger = 2 packets
     s = OnlineSync(cfg, methods=(), auto_pair=False)
     for p in rows:
         s.on_packet(p)
@@ -736,8 +727,8 @@ def truth_from_csv(rows, cfg):
 
 
 def replay(rows, cfg, truth=None, pairing="coarse", grid_s=5.0, methods=METHODS):
-    """Run the online pipeline over a whole CSV. Estimates are causal: each one
-    uses only packets that arrived before its query time."""
+    # run the online pipeline over the CSV. causal: each estimate only uses
+    # packets that arrived before its query time
     t0 = rows[0].pi_us
     t_end = (rows[-1].pi_us - t0) / 1e6
     queries = [(t, None) for t in np.arange(grid_s, t_end, grid_s)]
@@ -774,11 +765,9 @@ def replay(rows, cfg, truth=None, pairing="coarse", grid_s=5.0, methods=METHODS)
 
 
 def evaluate(records, methods=METHODS):
-    """Error statistics against truth, per method.
-
-    lock_s  first time the method gives an event-based estimate (HAEST: any estimate)
-    mae_locked, p95_locked, max_locked  errors from lock_s on
-    """
+    # error vs truth per method.
+    # lock_s = first event-based estimate (HAEST: first estimate);
+    # *_locked = errors from lock_s on
     tr = [r for r in records if r[1] is not None]
     res = {}
     for m in methods:
@@ -841,13 +830,9 @@ def summary(sync, records, methods=METHODS, out=None):
 
 
 def calibrate_bias(rows, sync, truth, eps_us=300.0, out=None):
-    """Measure --bias-us from a run that has both knock events and truth pulses.
-
-    For each event pair, z = t_sound - t_acu = true offset + (sound delay - ACU delay).
-    The truth pulses give the true offset (interpolated to the event time), so
-    z - truth is the bias of that one knock. Knocks at one spot give one tight
-    cluster; the median of the largest cluster is the value for --bias-us.
-    """
+    # get --bias-us from a run with knocks + truth pulses.
+    # z = true offset + (sound delay - ACU delay), truth gives the true offset,
+    # so z - truth = bias of that knock. median of the biggest cluster = bias
     out = out or sys.stdout
     tp = np.array(sorted(truth_to_pi(rows, truth, rows[0].pi_us)))
     if len(tp) < 2 or not sync.pairs:
@@ -856,7 +841,7 @@ def calibrate_bias(rows, sync, truth, eps_us=300.0, out=None):
         return None
     pt = np.array([p[0] for p in sync.pairs])
     pz = np.array([p[1] for p in sync.pairs])
-    inside = (pt >= tp[0, 0]) & (pt <= tp[-1, 0])  # interpolate only, never extrapolate
+    inside = (pt >= tp[0, 0]) & (pt <= tp[-1, 0])  # no extrapolation
     if not inside.any():
         print("calibrate: no knock pairs between the first and last truth pulse", file=out)
         return None
@@ -893,7 +878,7 @@ def write_estimates(path, records, methods=METHODS):
 
 
 def plot(path, rows, sync, records, methods=METHODS):
-    """Deliverable 3: delay, offset and drift over time (and error if there is truth)."""
+    # deliverable 3: BLE delay, offset, drift (+ error if we have truth)
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -905,7 +890,7 @@ def plot(path, rows, sync, records, methods=METHODS):
     colors = {"haest": "#d1495b", "packets": "#8d99ae", "ours_events": "#edae49",
               "ours_hybrid": "#00798c"}
 
-    # 1. BLE delay above the minimum, per node
+    # 1. BLE delay above min, per node
     top99 = 0.0
     for n, name, col in ((NODE_ACU, "ACU", "#30638e"), (NODE_SOUND, "sound", "#d1495b")):
         ps = [p for p in rows if p.node == n]
@@ -922,7 +907,7 @@ def plot(path, rows, sync, records, methods=METHODS):
     ax[0].set_ylabel("BLE delay above\nminimum (ms)")
     ax[0].legend(loc="upper right", markerscale=8)
 
-    # 2. Offset. Subtract one constant so ms-size changes are visible.
+    # 2. offset (minus a constant so ms changes are visible)
     ref = next((r[2]["ours_hybrid"]["offset_us"] for r in records
                 if r[2].get("ours_hybrid") and r[2]["ours_hybrid"]["mode"] == "event"), None)
     if ref is None:
@@ -943,7 +928,7 @@ def plot(path, rows, sync, records, methods=METHODS):
     ax[1].set_ylabel(f"offset - {C / 1e6:.3f} s\n(ms)")
     ax[1].legend(loc="upper right", fontsize=8, ncol=3)
 
-    # 3. Drift
+    # 3. drift
     for m in methods:
         pts = [(r[0], r[2][m]["drift_ppm"]) for r in records if r[2].get(m)]
         if pts:
@@ -952,7 +937,7 @@ def plot(path, rows, sync, records, methods=METHODS):
     ax[2].set_ylabel("drift (ppm)")
     ax[2].legend(loc="upper right", fontsize=8, ncol=2)
 
-    # 4. Error vs truth
+    # 4. error vs truth
     if has_truth:
         for m in methods:
             pts = [(r[0], r[2][m]["offset_us"] - r[1]) for r in records
@@ -969,13 +954,10 @@ def plot(path, rows, sync, records, methods=METHODS):
     fig.tight_layout()
     fig.savefig(path, dpi=130)
 
-
-# --------------------------------------------------------------------------
-# Live mode
-# --------------------------------------------------------------------------
+# ================ live mode ================
 
 def follow(path, cfg, every_s=5.0):
-    """Read the CSV as ble_rx.py appends to it, and print the hybrid estimate."""
+    # tail the CSV while ble_rx.py writes it, print the hybrid estimate
     sync = OnlineSync(cfg, methods=("ours_hybrid",))
     last_tx = {}  # node -> last tx_us, to notice a reboot
     cpu0, wall0 = time.process_time(), time.monotonic()
@@ -1046,6 +1028,9 @@ def main(argv=None):
     p.add_argument("--plot", help="save plots to this PNG")
     p.add_argument("--out", help="save estimates to this CSV")
     p.add_argument("--follow", action="store_true", help="live mode")
+    p.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS),
+                   help="methods to run, tabulate and plot (default: all), "
+                        "e.g. --methods packets ours_events ours_hybrid")
     p.add_argument("--calibrate-bias", action="store_true",
                    help="measure --bias-us from knocks + truth pulses in this run")
     p.add_argument("--no-weights", dest="use_weights", action="store_false", default=None)
@@ -1073,15 +1058,16 @@ def main(argv=None):
         truth = truth_from_csv(rows, cfg) or None
         if truth:
             print(f"Truth: {len(truth)} truth-pulse pairs from the CSV")
-    sync, records = replay(rows, cfg, truth=truth, pairing=args.pairing)
-    summary(sync, records)
+    methods = tuple(m for m in METHODS if m in args.methods)
+    sync, records = replay(rows, cfg, truth=truth, pairing=args.pairing, methods=methods)
+    summary(sync, records, methods)
     if args.calibrate_bias:
         print()
         calibrate_bias(rows, sync, truth or [])
     if args.out:
-        write_estimates(args.out, records)
+        write_estimates(args.out, records, methods)
     if args.plot:
-        plot(args.plot, rows, sync, records)
+        plot(args.plot, rows, sync, records, methods)
     return 0
 
 
