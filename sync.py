@@ -12,7 +12,7 @@ Numpy, Matplotlib
 
 Four methods get the same data, so you can compare them:
   haest        Baseline. Our reimplementation of HAEST (RTAS 2024) Section V-A:
-               k-means on event offsets, mean of the cluster slopes, offset of the least-delay cluster (see haest_pick).
+               k-means on event offsets, mean of the cluster slopes, offset of the least-delay cluster.
   packets      Packet timing only: the lower envelope of the BLE delay. No events.
   ours_events  Our Kalman filter, events only.
   ours_hybrid  Our Kalman filter. The packets give the drift, the events give the offset.
@@ -21,7 +21,7 @@ Usage:
   python3 sync.py run.csv --bias-us -1100                  # summary of all methods
   python3 sync.py run.csv --bias-us -1100 --truth truth.csv --plot sync.png --out est.csv
   python3 sync.py run.csv --pairing pattern                # pair events without packet timing
-  python3 sync.py run.csv --follow                         # live, while ble_rx.py writes run.csv
+  python3 sync.py run.csv --follow                         # live, while ble_rxv2.py writes run.csv
   python3 sync.py cal.csv --calibrate-bias                 # measure --bias-us (knocks + truth pulses)
 
 --bias-us is the calibrated (sound delay - ACU delay) for your reference tap position.
@@ -49,7 +49,7 @@ NODE_SOUND = 2
 NODES = (NODE_ACU, NODE_SOUND)
 METHODS = ("haest", "packets", "ours_events", "ours_hybrid")
 
-# One CSV row from ble_rx.py. pi_us is the Pi monotonic clock in us.
+# One CSV row from ble_rxv2.py. pi_us is the Pi monotonic clock in us.
 Packet = namedtuple("Packet", "pi_us node seq t_edge tx level trigger")
 # One detected event. t_pi is Pi time in s from the start of the run.
 Event = namedtuple("Event", "node t_pi t_edge level")
@@ -114,7 +114,7 @@ def parse_row(rec):
 
 
 def load_csv(path):
-    """Read a ble_rx.py CSV. Keep only data after the last reboot of each node."""
+    """Read a ble_rxv2.py CSV. Keep only data after the last reboot of each node."""
     with open(path, newline="") as f:
         rows = [p for p in (parse_row(r) for r in csv.reader(f)) if p is not None]
     rows.sort(key=lambda p: p.pi_us)
@@ -957,7 +957,7 @@ def plot(path, rows, sync, records, methods=METHODS):
 # ================ live mode ================
 
 def follow(path, cfg, every_s=5.0):
-    # tail the CSV while ble_rx.py writes it, print the hybrid estimate
+    # tail the CSV while ble_rxv2.py writes it, print the hybrid estimate
     sync = OnlineSync(cfg, methods=("ours_hybrid",))
     last_tx = {}  # node -> last tx_us, to notice a reboot
     cpu0, wall0 = time.process_time(), time.monotonic()
@@ -1022,7 +1022,7 @@ def config_from_args(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("csv", help="CSV from ble_rx.py (or sync_sim.py)")
+    p.add_argument("csv", help="CSV from ble_rxv2.py (or sync_sim.py)")
     p.add_argument("--truth", help="truth CSV: t_acu_us,t_sound_us per row")
     p.add_argument("--pairing", choices=("coarse", "pattern"), default="coarse")
     p.add_argument("--plot", help="save plots to this PNG")

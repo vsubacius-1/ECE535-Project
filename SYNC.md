@@ -1,7 +1,7 @@
 # Sync algorithm: hybrid Kalman filter
 
 `sync.py` calculates the clock offset and drift between the two ESP32 nodes. It reads the
-CSV that `ble_rx.py` writes. It runs four methods on the same data, so you can compare them:
+CSV that `ble_rxv2.py` writes. It runs four methods on the same data, so you can compare them:
 
 | Method | What it uses | Purpose |
 |---|---|---|
@@ -17,7 +17,7 @@ Offset means `t_sound − t_acu` for one physical instant, in µs. Drift is in p
 | File | Purpose |
 |---|---|
 | `sync.py` | The algorithm, offline replay, live mode, plots |
-| `sync_sim.py` | Simulator. It writes a CSV in the `ble_rx.py` format, plus the true offsets |
+| `sync_sim.py` | Simulator. It writes a CSV in the `ble_rxv2.py` format, plus the true offsets |
 | `sync_eval.py` | Runs all methods on 7 scenarios and prints a Markdown table for the report |
 | `test_sync.py` | 20 tests. Run `python3 -m unittest test_sync -v` |
 | `truth_pulse.py` | Sends the truth pulse to both ESP32s (evaluation only, see "Truth") |
@@ -44,9 +44,9 @@ python3 sync_eval.py            # comparison table, about 30 s
 On real data:
 
 ```bash
-python3 ble_rx.py --out run.csv                     # record (Ctrl-C to stop)
+python3 ble_rxv2.py --out run.csv                     # record (Ctrl-C to stop)
 python3 sync.py run.csv --bias-us <your value> --plot sync.png --out est.csv
-python3 sync.py run.csv --follow --bias-us <value>  # live, in a 2nd terminal while ble_rx.py runs
+python3 sync.py run.csv --follow --bias-us <value>  # live, in a 2nd terminal while ble_rxv2.py runs
 ```
 
 The live mode prints the offset, the drift, the 1-sigma error and the CPU use every 5 s.
